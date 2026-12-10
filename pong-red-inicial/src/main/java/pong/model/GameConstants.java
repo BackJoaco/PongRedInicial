@@ -1,5 +1,6 @@
 package pong.model;
 
+@ConfiguracionJuego(host = "localhost", puerto = 12345, velocidadPelota = 3)
 public final class GameConstants {
 
     private GameConstants() {}
@@ -25,7 +26,7 @@ public final class GameConstants {
     public static final int BALL_SIZE = 12;
     public static final int BALL_INITIAL_X = (SCREEN_WIDTH - BALL_SIZE) / 2;
     public static final int BALL_INITIAL_Y = (PLAY_AREA_HEIGHT - BALL_SIZE) / 2;
-    public static final int BALL_BASE_SPEED_X = 2;
+    public static final int BALL_BASE_SPEED_X = 5;
     public static final int BALL_BASE_SPEED_Y = 3;
     public static final int BALL_MIN_Y = 0;
     public static final int BALL_MAX_Y = PLAY_AREA_HEIGHT - BALL_SIZE; // 353 px

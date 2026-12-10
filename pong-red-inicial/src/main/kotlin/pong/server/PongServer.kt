@@ -4,9 +4,14 @@ import com.sun.net.httpserver.HttpExchange
 import com.sun.net.httpserver.HttpHandler
 import com.sun.net.httpserver.HttpServer
 import pong.model.ClientCommand
+import pong.model.ColaEventos
+import pong.model.ConfiguracionJuegoException
+import pong.model.ConfiguradorJuego
 import pong.model.EventContainer
 import pong.model.GameConstants
 import pong.model.GameState
+import pong.model.JuegoConfig
+import pong.model.MovimientoInvalidoException
 import pong.model.PhysicsEngine
 import pong.model.PhysicsState
 import java.io.IOException
@@ -15,36 +20,45 @@ import java.nio.charset.StandardCharsets
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
-class PongServer {
-    private val physicsEngine = PhysicsEngine()
+class PongServer(private val config: JuegoConfig) {
+    private val physicsEngine = PhysicsEngine(config.velocidadPelota)
     private var p1Connected = false
     private var p2Connected = false
 
     private val defaultState = GameState()
 
     // Estructuras provistas
-    private val inputCommandsContainer = EventContainer()
-    private val outputPhysicsStateContainer = EventContainer()
+    private val inputCommandsContainer = ColaEventos<ClientCommand>()
+    private val outputPhysicsStateContainer = ColaEventos<PhysicsState>()
 
+    private val stateLock = Any()
+
+    @Volatile
     private var lastPs: PhysicsState = physicsEngine.tick()
+
     private val gameLoopScheduler = Executors.newSingleThreadScheduledExecutor()
+    private val httpExecutor = Executors.newFixedThreadPool(10)
 
     init {
         val framePeriodMs = (1000 / GameConstants.TARGET_FPS).toLong()
         gameLoopScheduler.scheduleAtFixedRate({
             try {
-                while (!inputCommandsContainer.isEmpty()) {
-                    val rawCommand = inputCommandsContainer.next()
-                    if (rawCommand != null) {
-                        val cmd = rawCommand as ClientCommand
-                        physicsEngine.movePaddle(cmd.playerId(), cmd.targetY())
+                synchronized(stateLock) {
+                    while (!inputCommandsContainer.estaVacia()) {
+                        val cmd = inputCommandsContainer.obtener()
+                        if (cmd != null) {
+                            try {
+                                physicsEngine.movePaddle(cmd.playerId(), cmd.targetY())
+                            } catch (e: MovimientoInvalidoException) {
+                                println("[GAME-LOOP] Movimiento rechazado: ${e.message}")
+                            }
+                        }
                     }
+
+                    val physicsState = physicsEngine.tick()
+                    lastPs = physicsState
+                    outputPhysicsStateContainer.agregar(physicsState)
                 }
-
-                val physicsState = physicsEngine.tick()
-                lastPs = physicsState
-                outputPhysicsStateContainer.add(physicsState)
-
             } catch (e: Exception) {
                 println("[GAME-LOOP] Error en simulación: ${e.message}")
             }
@@ -54,10 +68,10 @@ class PongServer {
     fun start() {
         try {
             val server = HttpServer.create(
-                InetSocketAddress(GameConstants.SERVER_HOST, GameConstants.SERVER_PORT), 0
+                InetSocketAddress(config.host, config.puerto), 0
             )
 
-            server.executor = null
+            server.executor = httpExecutor
 
             // POST /connect?player=1 o /connect?player=2
             server.createContext("/connect", object : HttpHandler {
@@ -70,28 +84,30 @@ class PongServer {
                     val query = exchange.requestURI.query
                     var requestedId = parseParam(query, "player")
 
-                    if (requestedId == -1) {
-                        requestedId = if (!p1Connected) defaultState.p1Id else if (!p2Connected) defaultState.p2Id else -1
-                    }
 
-                    val response: String = when (requestedId) {
-                        // Toma los datos provisionalmente de defaultState
-                        defaultState.p1Id -> {
-                            p1Connected = true
-                            println("[SERVER] Jugador 1 (${defaultState.p1Name}) conectado.")
-                            "INIT:${defaultState.p1Id},${defaultState.p1Name},${defaultState.p1KeyUp},${defaultState.p1KeyDown}"
-                        }
-                        defaultState.p2Id -> {
-                            p2Connected = true
-                            println("[SERVER] Jugador 2 (${defaultState.p2Name}) conectado.")
-                            "INIT:${defaultState.p2Id},${defaultState.p2Name},${defaultState.p2KeyUp},${defaultState.p2KeyDown}"
-                        }
-                        else -> {
-                            "FULL"
-                        }
-                    }
 
-                    physicsEngine.isGameRunning = (p1Connected && p2Connected)
+                    val response: String = synchronized(stateLock) {
+                        if (requestedId == -1) {
+                            requestedId = if (!p1Connected) defaultState.p1Id else if (!p2Connected) defaultState.p2Id else -1
+                        }
+                        val res = when (requestedId) {
+                            defaultState.p1Id -> {
+                                p1Connected = true
+                                println("[SERVER] Jugador 1 (${defaultState.p1Name}) conectado.")
+                                "INIT:${defaultState.p1Id},${defaultState.p1Name},${defaultState.p1KeyUp},${defaultState.p1KeyDown}"
+                            }
+                            defaultState.p2Id -> {
+                                p2Connected = true
+                                println("[SERVER] Jugador 2 (${defaultState.p2Name}) conectado.")
+                                "INIT:${defaultState.p2Id},${defaultState.p2Name},${defaultState.p2KeyUp},${defaultState.p2KeyDown}"
+                            }
+                            else -> {
+                                "FULL"
+                            }
+                        }
+                        physicsEngine.isGameRunning = (p1Connected && p2Connected)
+                        res
+                    }
                     sendResponse(exchange, 200, response)
                 }
             })
@@ -107,15 +123,18 @@ class PongServer {
                     val query = exchange.requestURI.query
                     val playerId = parseParam(query, "player")
 
-                    if (playerId == defaultState.p1Id) {
-                        p1Connected = false
-                        println("[SERVER] Jugador 1 (${defaultState.p1Name}) desconectado.")
-                    } else if (playerId == defaultState.p2Id) {
-                        p2Connected = false
-                        println("[SERVER] Jugador 2 (${defaultState.p2Name}) desconectado.")
+                    synchronized(stateLock) {
+                        if (playerId == defaultState.p1Id) {
+                            p1Connected = false
+                            println("[SERVER] Jugador 1 (${defaultState.p1Name}) desconectado.")
+                        } else if (playerId == defaultState.p2Id) {
+                            p2Connected = false
+                            println("[SERVER] Jugador 2 (${defaultState.p2Name}) desconectado.")
+                        }
+
+                        physicsEngine.isGameRunning = (p1Connected && p2Connected)
                     }
 
-                    physicsEngine.isGameRunning = (p1Connected && p2Connected)
                     sendResponse(exchange, 200, "OK")
                 }
             })
@@ -133,7 +152,8 @@ class PongServer {
                     val targetY = parseParam(query, "y")
 
                     if (playerId != -1 && targetY != -1) {
-                        inputCommandsContainer.add(ClientCommand(playerId, targetY))
+                        // ColaEventos es thread-safe, no requiere bloquear stateLock
+                        inputCommandsContainer.agregar(ClientCommand(playerId, targetY))
                         sendResponse(exchange, 200, "OK")
                     } else {
                         sendResponse(exchange, 400, "Parametros invalidos")
@@ -150,10 +170,10 @@ class PongServer {
                     }
 
                     var physicsStateToSend = lastPs
-                    while (!outputPhysicsStateContainer.isEmpty()) {
-                        val raw = outputPhysicsStateContainer.next()
-                        if (raw != null) {
-                            physicsStateToSend = raw as PhysicsState
+                    while (!outputPhysicsStateContainer.estaVacia()) {
+                        val nextState = outputPhysicsStateContainer.obtener()
+                        if (nextState != null) {
+                            physicsStateToSend = nextState
                         }
                     }
 
@@ -195,5 +215,10 @@ class PongServer {
 }
 
 fun main() {
-    PongServer().start()
+    try {
+        val config = ConfiguradorJuego.cargarConfiguracion(GameConstants::class.java)
+        PongServer(config).start()
+    } catch (e: ConfiguracionJuegoException) {
+        System.err.println("[SERVER] Error de configuración: ${e.message}")
+    }
 }

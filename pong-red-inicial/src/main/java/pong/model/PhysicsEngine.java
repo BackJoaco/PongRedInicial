@@ -13,6 +13,17 @@ public class PhysicsEngine {
     private int score2 = 0;
     private boolean gameRunning = false;
 
+    public PhysicsEngine(int velocidadPelota) {
+        if (velocidadPelota <= 0) {
+            throw new IllegalArgumentException("La velocidad de la pelota debe ser positiva.");
+        }
+        this.ballSpeedY = velocidadPelota;
+        resetGame();
+    }
+
+    public PhysicsEngine() {
+    }
+
     public void setGameRunning(boolean running) {
         this.gameRunning = running;
         if (!running) {
@@ -24,11 +35,12 @@ public class PhysicsEngine {
         return gameRunning;
     }
 
-    public void movePaddle(int playerId, int targetY) {
-        if (targetY < PADDLE_MIN_Y) {
-            targetY = PADDLE_MIN_Y;
-        } else if (targetY > PADDLE_MAX_Y) {
-            targetY = PADDLE_MAX_Y;
+    public void movePaddle(int playerId, int targetY) throws MovimientoInvalidoException {
+        if (targetY < PADDLE_MIN_Y || targetY > PADDLE_MAX_Y) {
+            throw new MovimientoInvalidoException(
+                    "Movimiento fuera de rango para jugador " + playerId + ": Y=" + targetY +
+                            " (rango válido: " + PADDLE_MIN_Y + ".." + PADDLE_MAX_Y + ")"
+            );
         }
 
         if (playerId == 1) {
